@@ -1,0 +1,328 @@
+---
+title: "How Fast Does Chicago Approve New Business Licenses?"
+subtitle: "PA 446 Final Project"
+author: Gulshan Mastonova
+date: December 07, 2026
+output:
+  html_document:
+  toc: true
+  toc_float: true
+  code_folding: hide
+---
+
+```{r}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5)
+
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(rpart)
+library(rpart.plot)
+library(knitr)
+
+licenses <- read_rds(here::here("data/clean/licenses_clean.rds"))
+
+```
+
+# INTRODUCTION
+
+In order for a new business to be open in Chicago, it's license needs to be approved by the city. The Department of Business Affairs and Consumer Protection (BACP) works with business licenses and it's goal is to process most licenses in about **15 days**. When approvals are slower and take more than 15 days, then the business owners have to pay the rent for the space they don't use, the hiring is delayed, and the neighborhood lode economic activity. If delays fall more heavily on some neighborhoods, the licensing process may widen the already economic gaps.
+
+**Research question:** *Can the type and location of a new business license application predict if it is approved within 15 days, and are quick approvals shared equitably across Chicago neighborhoods?*
+
+# DATA
+
+## Sources
+1. **City of Chicago Data Portal, Business Licenses (dataset r5kz-chrr)**, accessed through the Socrata API (`scripts/01_get_data.R`): all new license applications (application type = 'ISSUE') created between January 2023 and December 2025.
+
+2. **U.S. Census Bureau, American Community Survey 5-year estimates (2023)**, accessed through the Census API, at the ZIP code level: median household income and poverty rate.
+
+## Cleaning decisions
+All cleaning is done in `scripts/02_clean_data.R`.
+
+```{r cleaning-log}
+cleaning_log <- read_csv(here::here("data/clean/cleaning_log.csv"))
+kable(cleaning_log, col.names = c("Cleaning step", "Rows remaining"),
+      format.args = list(big.mark = ","))
+```
+
+Of the total of 21,271 new applications, 2,499 were outside Chicago and 1,580 had no approval date (likely still pending, withdrawn, or denied). There was no record of negative approval times. The final dataset has **17,192 approved licenses**.
+
+- **Chicago only:** businesses outside city limits have no community area. 
+- **The clock starts when requirements are complete**, not when the application is created, because applicants sometimes take months to submit documents. 
+- **Approved applications only:** pending or denied applications have no approval date, so the slowest cases may be missing (see Ethics section). 
+- **Census missing codes:** the value `-66666666` ("no estimate") was set to missing. 99.5% of licenses matched a Census ZIP code. 
+- **License types:** the 8 most common types were kep; the rest were grouped as "Other". 
+
+## Target variable
+`quick_approval` = **1** if approved within 15 days of the requirements being complete (the city's own target), **0** otherwise. 
+
+```{r target-share}
+licenses |>
+  count(quick_approval) |>
+  mutate(meaning = if_else(quick_approval == 1, "Approved within 15 days",
+                           "Took longer than 15 days"),
+         share = scales::percent(n / sum(n), accuracy = 0.1)) |>
+  select(quick_approval, meaning, n, share) |>
+  kable(format.args = list(big.mark = ","))
+```
+
+# Findings
+
+## 1. Most licenses are fast, but many wait much longer
+
+```{r viz1}
+licenses |>
+  filter(days_to_approve <= 120) |>
+  ggplot(aes(x = days_to_approve)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = "steelblue", color = "white") +
+  geom_vline(xintercept = 15, linetype = "dashed", color = "red") +
+  annotate("text", x = 17, y = Inf, label = "City target: 15 days",
+           hjust = 0, vjust = 2, color = "red") +
+  labs(title = "Most licenses are approved quickly, but many wait much longer",
+       subtitle = "New business licenses approved 2023-2025 (shown up to 120 days)",
+       x = "Days from complete application to approval",
+       y = "Number of licenses") +
+  theme_minimal()
+```
+
+The median license is approved is **2 days**, and over half are approved within 5 days. But the average is **31 days**, pulled up by a long tail: some applications waited more than three years. Overall, **36.5%** of licenses missed the city's 15-day target. (The chart is cut at 120 days so the shape is readable). 
+
+## 2. Approval speed depends heavily on license type
+```{r viz2}
+licenses |>
+  group_by(license_type) |>
+  summarise(n = n(), quick_rate = mean(quick_approval)) |>
+  mutate(label = paste0(license_type, " (n=", n, ")")) |>
+  ggplot(aes(x = reorder(label, quick_rate), y = quick_rate)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = scales::percent(quick_rate, accuracy = 1)),
+            hjust = -0.1, size = 3.5) +
+  geom_hline(yintercept = mean(licenses$quick_approval),
+             linetype = "dashed", color = "gray40") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.1)) +
+  labs(title = "Approval speed depends heavily on license type",
+       subtitle = "Share approved within 15 days (dashed line = citywide average)",
+       x = NULL, y = "Approved within 15 days") +
+  theme_minimal()
+
+```
+
+Pop-up Retail (97%), Limited Business (95%), and Special Even Liquor (94%) licenses are almost always approved within 15 days. In contrast, only **19%** of Retail Food Establishment licenses, **11%** of Consumption on Premises licenses, and **1%** of Tobacco licenses meet the target. These license types likely require additional steps, for instance health inspections, before approval. 
+
+## 3. Equity: are lower-income neighborhoods slower?
+```{r viz3}
+slow_types <- c("Retail Food Establishment", "Tobacco",
+                "Consumption on Premises - Incidental Activity")
+
+licenses |>
+  filter(!is.na(income_group)) |>
+  mutate(type_group = if_else(license_type %in% slow_types,
+                              "Food, tobacco & consumption licenses",
+                              "All other licenses")) |>
+  group_by(income_group, type_group) |>
+  summarise(n = n(), quick_rate = mean(quick_approval), .groups = "drop") |>
+  ggplot(aes(x = income_group, y = quick_rate, fill = type_group)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = paste0(scales::percent(quick_rate, accuracy = 1),
+                               "\n(n=", n, ")")),
+            position = position_dodge(width = 0.9), vjust = -0.3, size = 3.2) +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.1)) +
+  scale_fill_manual(values = c("steelblue", "darkorange")) +
+  labs(title = "Do businesses in lower-income neighborhoods wait longer?",
+       subtitle = "Share approved within 15 days, by ZIP code median household income",
+       x = "Neighborhood (ZIP code) median household income",
+       y = "Approved within 15 days", fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+```
+
+At first glance, businesses in low-income ZIP codes (with a median income of less than $50,000) are approved quickly less often (**58%**) than those in middle-income (**66%**) and high-income (**63%**) areas. But **within the same kind of licenses, low-income areas are not slower**: 82% vs 81% vs 78% for most licenses, and 13% vs 18% vs 14% for food, tobacco, and consumption licenses. The overall gap comes from the **license mix**: about **35%** of applications in low-income ZIP codes are the slow license types, compared with about **24%** in middle- and high-income areas. The slowest processes therefore fall more heavily on lower-income neighborhoods, even though the city doesn't appear to treat them differently. 
+
+
+# Decision Tree Analysis
+
+## Setup
+**Target:** `quick_approval` (1 = approved within 15 days, 0 = took longer).
+**Predictors:** community area and neighborhood income group (location); license type, number of business activities, conditional approval, and the month the application became complete (application details).
+**Leakage check:** the approval date, issue date, payment date, license status, and `days_to_approve` are **not** used as predictors, because they reveal the outcome.
+
+The data was split randomly into **80% training** and **20% test** sets with `set.seed(446)`. The models were trained on the training data only. Tree growth was limited (`maxdepth = 4`, `cp = 0.001`, `minsplit = 50`) to avoid overfitting.
+
+```{r model-setup}
+model_data <- licenses |>
+  mutate(quick_approval       = factor(quick_approval, levels = c(0, 1)),
+         community_area_name  = factor(community_area_name),
+         conditional_approval = factor(conditional_approval)) |>
+  select(quick_approval, community_area_name, income_group,
+         license_type, n_activities, conditional_approval, start_month)
+
+set.seed(446)
+train_index <- sample(nrow(model_data), size = round(0.8 * nrow(model_data)))
+train <- model_data[train_index, ]
+test  <- model_data[-train_index, ]
+
+tibble(Set = c("Training", "Test"),
+       Rows = c(nrow(train), nrow(test)),
+       `Share quick (1)` = scales::percent(c(mean(train$quick_approval == "1"),
+                                             mean(test$quick_approval == "1")),
+                                           accuracy = 0.1)) |>
+  kable(format.args = list(big.mark = ","))
+```
+
+## Two models
+
+- **Model A (location only):** community area + neighborhood income group
+- **Model B (location + license details):** Model A's predictors plus license type, number of business activities, conditional approval, and start month
+
+```{r train-models}
+tree_control <- rpart.control(maxdepth = 4, cp = 0.001, minsplit = 50)
+
+model_a <- rpart(quick_approval ~ community_area_name + income_group,
+                 data = train, method = "class", control = tree_control)
+
+model_b <- rpart(quick_approval ~ community_area_name + income_group +
+                   license_type + n_activities + conditional_approval + start_month,
+                 data = train, method = "class", control = tree_control)
+```
+
+### Model B tree
+
+```{r tree-b, fig.height = 5}
+rpart.plot(model_b, extra = 104, main = "Model B: Location + license details")
+```
+
+### Model A rules
+Model A's tree splits on long lists of community areas, so its rules are shown as text:
+
+```{r rules-a}
+rpart.rules(model_a)
+```
+
+### Variable importance (Model B)
+
+```{r importance}
+tibble(Variable = names(model_b$variable.importance),
+       Importance = round(model_b$variable.importance, 1)) |>
+  kable()
+```
+
+## Evaluation on the test data
+
+```{r evaluate}
+evaluate <- function(model, data) {
+  predicted <- predict(model, data, type = "class")
+  cm <- table(Predicted = predicted, Actual = data$quick_approval)
+  TP <- cm["1", "1"]; TN <- cm["0", "0"]
+  FP <- cm["1", "0"]; FN <- cm["0", "1"]
+  list(cm = cm,
+       accuracy    = (TP + TN) / sum(cm),
+       sensitivity = TP / (TP + FN),
+       specificity = TN / (TN + FP))
+}
+
+a_test  <- evaluate(model_a, test);  b_test  <- evaluate(model_b, test)
+a_train <- evaluate(model_a, train); b_train <- evaluate(model_b, train)
+```
+
+**Confusion matrix, Model B (test data):**
+
+```{r cm-b}
+b_test$cm
+```
+
+**Confusion matrix, Model A (test data):**
+
+```{r cm-a}
+a_test$cm
+```
+
+**Model comparison:**
+
+```{r comparison}
+pct <- function(x) scales::percent(x, accuracy = 0.1)
+
+tibble(
+  Metric = c("Test accuracy", "Sensitivity (quick found)",
+             "Specificity (slow found)", "Training accuracy"),
+  `Model A: Location only` = pct(c(a_test$accuracy, a_test$sensitivity,
+                                   a_test$specificity, a_train$accuracy)),
+  `Model B: Location + license details` = pct(c(b_test$accuracy, b_test$sensitivity,
+                                                b_test$specificity, b_train$accuracy))
+) |>
+  kable()
+```
+
+## Interpretation
+
+**Model A is no better than guessing.** Its test accuracy (63.1%) is about the same as simply predicting "quick" for every license (63.5% of licenses are quick). It identifies only **2.9%** of the slow licenses. Knowing where a business is located does not help predict approval speed.
+
+**Model B performs much better:** **84.8%** test accuracy, catching about 85% of both quick (sensitivity 84.4%) and slow (specificity 85.5%) licenses.
+
+**Training vs. test:** Model B's training accuracy (85.1%) is almost identical to its test accuracy (84.8%). The 0.3-point gap shows the model is not overfitting; it works as well on licenses it has never seen.
+
+**Recommendation: Model B.** It is far more accurate and is especially better at identifying slow licenses, which is what matters for planning and support.
+
+### First split and decision rules
+- **First split:** the tree's first and only question is the **license type**. It is by far the most important variable (importance about 3,000, roughly 10 times the next variable).
+- **Rule 1:** if the license is **Retail Food Establishment, Tobacco, Consumption on Premises, or another less common type** (40% of licenses), predict **slow**. Only 23% of these are approved within 15 days.
+- **Rule 2:** if the license is **Limited Business, Regulated Business, Pop-Up Retail, or a Special Event license** (60% of licenses), predict **quick**. 91% are approved within 15 days.
+- **Rule 3 (Model A):** the only group the location model predicts as slow is a small set of community areas (East Garfield Park, Englewood, Fuller Park, Montclare, North Lawndale), just 3% of licenses, and even there only 54% are slow. Location adds very little once license type is known.
+
+Model B stops after one split because further splits would not change any prediction: every subgroup of the slow license types is still mostly slow, and every subgroup of the other types is still mostly quick.
+
+### What errors would mean
+- **False positive (182 test licenses):** the model predicts *quick*, but the license was actually *slow*. This is the more harmful error for residents. An owner may sign a lease, hire staff, or plan an opening expecting approval in two weeks, then wait months. If the city used the model to target help, these applicants would be missed.
+- **False negative (340 test licenses):** the model predicts *slow*, but the license was actually *quick*. This is less harmful: the city might give extra guidance or staff time to applicants who did not need it.
+
+
+# Ethics and Fairness
+
+## Biases and limitations in the data
+- **Missing cases:** the analysis includes only **approved** licenses. 1,580 applications had no approval date because they are still pending, were withdrawn, or were denied. These are likely the *slowest and hardest* cases, so the true delay problem is probably **worse** than this report shows.
+- **Who applies:** the data includes only businesses that applied. Entrepreneurs who gave up before applying, for example because the process seemed too complex or costly, are invisible. This may hide barriers in neighborhoods with fewer resources.
+- **Small samples in some neighborhoods:** several South Side community areas had very few applications (for example Riverdale 5, Burnside 7, Oakland 10). Results for these areas are unreliable, and the model learns little about them.
+- **Unknown causes of delay:** the data does not the reason for this delay: an inspection, missing documents, zoning review, or applicant delay. The clock starts at "requirements complete," but some delay may still come from the applicant, not the city.
+- **ZIP codes are rough neighborhood measures:** ZIP codes are not divided among wealthy and poor blocks; one ZIP code can have both of them; so income groups are approximate.
+
+## How these biases might affect decisions
+- If the city used the model to decide **where to send support**, it could miss applicants whose cases are absent from the data (pending, withdrawn, or discouraged).
+- A model trained on past patterns **reproduces past processes**. If food and tobacco licenses are slow because of under-staffed inspections, the model would simply predict that they will stay slow, rather than show how to fix it.
+- **False positives** (predicted quick, actually slow) put the burden on business owners, who may make costly plans based on a wrong expectation. Because low-income neighborhoods have a higher share of slow license types, these errors and delays fall disproportionately on lower-income communities.
+- The model should **not** be used to rank or deprioritize individual applicants or neighborhoods.
+
+## Presenting findings responsibly to policymakers
+- **Lead with the process, not the neighborhood.** The main driver of delay is license type, not location. Framing the finding as "slow neighborhoods" would be misleading and could stigmatize communities.
+- **Show the composition effect clearly:** low-income areas look slower overall only because they have more food and tobacco applications. The policy lever is the licensing process for those types.
+- **Be transparent about uncertainty:** report the missing pending/denied cases and the small samples in some areas.
+- **Use the model as a planning tool, not a decision rule:** for example, to warn applicants about realistic timelines or to plan inspector capacity, always with human review.
+
+# Conclusion and Policy Implications
+
+Most new business licenses in Chicago are approved quickly (median: 2 days), but **36.5% miss the city's 15-day target**, and some wait months or years. A decision tree shows that **license type**, not location, is what predicts delay: food, tobacco, and consumption licenses are rarely approved within 15 days, while most other licenses almost always are. The location-only model performed no better than guessing.
+
+The equity picture is subtle. Low-income neighborhoods have lower quick-approval rates overall, but this comes from their **higher share of slow license types**, not from different treatment of the same licenses. Still, the burden of the slowest processes falls more heavily on lower-income communities.
+
+**Policy implications:**
+
+1. **Focus improvement on the slowest license types:** review the steps for Retail Food, Tobacco, and Consumption on Premises licenses (for example inspection scheduling and coordination between departments).
+2. **Set realistic expectations:** tell applicants for these license types up front that approval usually takes longer than 15 days, so they can plan leases and openings.
+3. **Targeted support:** offer pre-application help for food businesses in lower-income neighborhoods, where these license types make up a larger share of applications.
+4. **Better data:** record the reason for delays and the outcome of pending or denied applications, so future analysis can show where the process breaks down.
+
+# Reproducibility
+
+All code and data are in the GitHub repository. To reproduce this report:
+
+1. `scripts/01_get_data.R`: downloads the data from the Chicago Data Portal and Census
+   APIs (requires a free Census API key saved as `CENSUS_API_KEY`).
+2. `scripts/02_clean_data.R`: cleans the data and creates `data/clean/licenses_clean.rds`.
+3. `reports/report.Rmd`: knit to produce this report.
+
+```{r session-info}
+sessionInfo()
+```
+
