@@ -1,0 +1,86 @@
+---
+title: "`r paste ('New Business License Approvals:', params$community_area, params$year)`"
+author: "Gulshan Mastonova, PA 446 Final Project"
+output: html_document
+params:
+  community_area: "Uptown"
+  year: 2025
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 4.5)
+library(dplyr)
+library(readr)
+library(ggplot2)
+library(knitr)
+
+licenses <- read_rds(here::here("data/clean/licenses_clean.rds"))
+
+
+# Filter to this report's year (citywide) and this community area 
+city_year <- licenses |> filter(as.character(start_year) == as.character(params$year))
+
+area_data <- city_year |> filter(community_area_name == params$community_area)
+
+```
+
+This report summarizes how quickly new business licenses in **`r params$community_area``** were approved in **`r params$year`**, compared with a whole Chicago. A license is considered as "quick" if it's approved within **15 days** of the application being complete (the city's own target). 
+
+## Key numbers
+
+
+```{r key-numbers}
+tibble(
+  Measure = c("New licenses approved",
+              "Approved within 15 days",
+              "Median days to approval"),
+  !!params$community_area := c(nrow(area_data),
+                               scales::percent(mean(area_data$quick_approval), accuracy = 1),
+                               median(area_data$days_to_approve)),
+  Chicago = c(nrow(city_year),
+              scales::percent(mean(city_year$quick_approval), accuracy = 1),
+              median(city_year$days_to_approve))
+) |>
+  kable()
+
+```
+
+## Approval speed by application type
+
+```{r type-chart}
+area_data |>
+  group_by(license_type) |>
+  summarise(n = n(), quick_rate = mean(quick_approval)) |>
+  ggplot(aes(x = reorder(license_type, quick_rate), y = quick_rate)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = paste0(scales::percent(quick_rate, accuracy = 1),
+                               " (n=", n, ")")),
+            hjust = -0.1, size = 3.3) +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1.25)) +
+  labs(title = paste("Share approved within 15 days,", params$community_area, params$year),
+       x = NULL, y = "Approved within 15 days") +
+  theme_minimal()
+
+```
+
+## Most common license types
+
+```{r type-table}
+area_data |>
+  count(license_type, sort = TRUE, name = "Licenses") |>
+  mutate(Share = scales::percent(Licenses / sum(Licenses), accuracy = 1)) |>
+  rename(`License type` = license_type) |>
+  kable()
+
+```
+
+*Note: small numbers mean less reliable percentages. Data: City of Chicago Data Portal (Business Licenses). Only approved licenses are included.*
+
+
+
+
+
+
+
